@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>3D Plane on Background</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: Arial, sans-serif;
+    }
+    #bgUploader {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 10;
+      background: white;
+      padding: 8px;
+      border-radius: 4px;
+    }
+    canvas {
+      display: block;
+    }
+    .corner-pin {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      border: 3px solid #fff;
+      background: #ff0000;
+      border-radius: 50%;
+      cursor: move;
+      box-shadow: 0 0 8px rgba(0,0,0,0.6);
+      z-index: 100;
+      pointer-events: auto;
+    }
+    .corner-pin:hover {
+      background: #ff3333;
+      transform: scale(1.2);
+    }
+  </style>
+</head>
+<body>
+  <input type="file" id="bgUploader" accept="image/*" />
+
+  <!-- Three.js + dat.gui -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.155.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dat.gui@0.7.9/build/dat.gui.min.js"></script>
+
+  <script>
+    let scene, camera, renderer, planeMesh, bgMesh, boxHelper;
+    let imageAspect = 16/9;
+    
+    // Base geometry for the box (we'll create a custom geometry with distorted front face)
+    let baseWidth = 2;
+    let baseHeight = 2;
+    let baseDepth = 0.2;
+    
+    // Pattern rendering
+    let patternCanvas = null;
+    let patternTexture = null;
+    let patterns = [];
+    
+    // Corner pin offsets (relative to the plane's local space)
+    let cornerOffsets = [
+      { x: -1, y: 1 },   // Top-left
+      { x: 1, y: 1 },    // Top-right
+      { x: 1, y: -1 },   // Bottom-right
+      { x: -1, y: -1 }   // Bottom-left
+    ];
+    
+    let cornerPinDivs = [];
+    let draggingPin = null;
+    let dragStartMouse = null;
+    let dragStartOffset = null;
+
+    init();
+    animate();
+
+    function init() {
+      scene = new THREE.Scene();
+
+      camera = new THREE.PerspectiveCamera(
+        60, window.innerWidth / window.innerHeight, 0.1, 2000
+      );
+      camera.position.set(0, 2, 6);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.outputColorSpace = THREE.SRGBColorSpace; // Ensure accurate colors
+      document.body.appendChild(renderer.domElement);
+
+      // Lighting - only affects MeshStandardMaterial, not MeshBasicMaterial
+      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.8);
+      hemiLight.position.set(0, 20, 0);
+      scene.add(hemiLight);
+
+      const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+      dirLight.position.set(5, 10, 7.5);
+      scene.add(dirLight);
+
+      // Background placeholder - use MeshBasicMaterial with no lighting influence
+      const bgGeometry = new THREE.PlaneGeometry(16, 9);
+      const bgMaterial = new THREE.MeshBasicMaterial({ 
+        color: 0xffffff,  // White to show image at full brightness
+        side: THREE.DoubleSide 
+      });
+      bgMesh = new THREE.Mesh(bgGeometry, bgMaterial);
+      bgMesh.position.z = -10;
+      scene.add(bgMesh);
+
+      // Create 3D box with distortable front face
+      createDistortableBox();
+
+      // Load patterns from localStorage
+      patterns = JSON.parse(localStorage.getItem("brickPatterns") || "[]");
+      
+      // GUI controls
+      const gui = new dat.GUI();
+      const params = {
+        pitch: 0,
+        roll: 0,
+        yaw: 0,
+        depth: 0.2,
+        posX: 0,
+        posY: 0,
+        posZ: 0,
+        pattern: 'None'
+      };
+
+      // Set rotation order to ZYX for more intuitive rotations
+      planeMesh.rotation.order = 'ZYX';
+
+      gui.add(params, "pitch", -180, 180).onChange(v => {
+        planeMesh.rotation.x = THREE.MathUtils.degToRad(v);
+        updateCornerPinPositions();
+      });
+      gui.add(params, "roll", -180, 180).onChange(v => {
+        planeMesh.rotation.z = THREE.MathUtils.degToRad(v);
+        updateCornerPinPositions();
+      });
+      gui.add(params, "yaw", -180, 180).onChange(v => {
+        planeMesh.rotation.y = THREE.MathUtils.degToRad(v);
+        updateCornerPinPositions();
+      });
+      gui.add(params, "depth", 0.01, 2).onChange(v => {
+        baseDepth = v;
+        recreateBoxGeometry();
+        updateCornerPinPositions();
+      });
+      gui.add(params, "posX", -5, 5).onChange(v => {
+        planeMesh.position.x = v;
+        updateCornerPinPositions();
+      });
+      gui.add(params, "posY", -5, 5).onChange(v => {
+        planeMesh.position.y = v;
+        updateCornerPinPositions();
+      });
+      gui.add(params, "posZ", -5, 5).onChange(v => {
+        planeMesh.position.z = v;
+        updateCornerPinPositions();
+      });
+
+      // Pattern selection dropdown
+      const patternOptions = ['None', ...patterns.map(p => p.name)];
+      gui.add(params, "pattern", patternOptions).name("Brick Pattern").onChange(v => {
+        if (v === 'None') {
+          clearPattern();
+        } else {
+          const pattern = patterns.find(p => p.name === v);
+          if (pattern) renderPatternOnPlane(pattern);
+        }
+      });
+
+      // Create corner pin UI elements
+      createCornerPinUI();
+
+      // Handle background upload
+      document.getElementById("bgUploader").addEventListener("change", e => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const url = URL.createObjectURL(file);
+        
+        const img = new Image();
+        img.onload = () => {
+          const imgWidth = img.width;
+          const imgHeight = img.height;
+          imageAspect = imgWidth / imgHeight;
+          
+          // Adjust canvas/renderer to match image aspect ratio
+          const windowAspect = window.innerWidth / window.innerHeight;
+          let canvasWidth = window.innerWidth;
+          let canvasHeight = window.innerHeight;
+          
+          // Fit canvas to image aspect ratio while filling window
+          if (imageAspect > windowAspect) {
+            // Image is wider - fit to width
+            canvasHeight = canvasWidth / imageAspect;
+          } else {
+            // Image is taller - fit to height
+            canvasWidth = canvasHeight * imageAspect;
+          }
+          
+          renderer.setSize(canvasWidth, canvasHeight);
+          camera.aspect = imageAspect;
+          camera.updateProjectionMatrix();
+          
+          // Load texture and apply to background
+          const loader = new THREE.TextureLoader();
+          loader.load(url, texture => {
+            // Dispose old texture if exists
+            if (bgMesh.material.map) {
+              bgMesh.material.map.dispose();
+            }
+            
+            bgMesh.material.map = texture;
+            bgMesh.material.needsUpdate = true;
+            
+            // Scale background plane to fill view while maintaining aspect ratio
+            // Calculate proper size based on camera FOV and position
+            const distance = Math.abs(camera.position.z - bgMesh.position.z);
+            const vFOV = THREE.MathUtils.degToRad(camera.fov);
+            const planeHeight = 2 * Math.tan(vFOV / 2) * distance;
+            const planeWidth = planeHeight * imageAspect;
+            
+            bgMesh.geometry.dispose();
+            bgMesh.geometry = new THREE.PlaneGeometry(planeWidth, planeHeight);
+            bgMesh.scale.set(1, 1, 1);
+          });
+        };
+        img.src = url;
+      });
+
+      // Mouse events for dragging pins
+      document.addEventListener('mousedown', onMouseDown);
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+      
+      // Mouse wheel for zoom
+      renderer.domElement.addEventListener('wheel', onMouseWheel, { passive: false });
+
+      window.addEventListener("resize", onWindowResize);
+    }
+
+    function createDistortableBox() {
+      const geometry = new THREE.BoxGeometry(baseWidth, baseHeight, baseDepth);
+      
+      // Create materials array for each face of the box
+      // Order: right, left, top, bottom, front, back
+      const materials = [
+        // Right face - with lighting
+        new THREE.MeshStandardMaterial({
+          color: 0x156289,
+          roughness: 0.4,
+          metalness: 0.1,
+          side: THREE.DoubleSide
+        }),
+        // Left face - with lighting
+        new THREE.MeshStandardMaterial({
+          color: 0x156289,
+          roughness: 0.4,
+          metalness: 0.1,
+          side: THREE.DoubleSide
+        }),
+        // Top face - with lighting
+        new THREE.MeshStandardMaterial({
+          color: 0x156289,
+          roughness: 0.4,
+          metalness: 0.1,
+          side: THREE.DoubleSide
+        }),
+        // Bottom face - with lighting
+        new THREE.MeshStandardMaterial({
+          color: 0x156289,
+          roughness: 0.4,
+          metalness: 0.1,
+          side: THREE.DoubleSide
+        }),
+        // Front face - NO lighting (for pattern texture - where corner pins are)
+        new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          side: THREE.DoubleSide
+        }),
+        // Back face - with lighting
+        new THREE.MeshStandardMaterial({
+          color: 0x156289,
+          roughness: 0.4,
+          metalness: 0.1,
+          side: THREE.DoubleSide
+        })
+      ];
+      
+      planeMesh = new THREE.Mesh(geometry, materials);
+      scene.add(planeMesh);
+    }
+
+    function recreateBoxGeometry() {
+      const oldGeometry = planeMesh.geometry;
+      const oldMaterials = planeMesh.material; // Save materials
+      const newGeometry = new THREE.BoxGeometry(baseWidth, baseHeight, baseDepth);
+      
+      // Apply corner distortions to new geometry
+      applyCornerDistortions(newGeometry);
+      
+      planeMesh.geometry = newGeometry;
+      
+      // Restore materials if they were replaced
+      if (!Array.isArray(planeMesh.material)) {
+        planeMesh.material = oldMaterials;
+      }
+      
+      oldGeometry.dispose();
+    }
+
+    function applyCornerDistortions(geometry) {
+      const positions = geometry.attributes.position;
+      const uvs = geometry.attributes.uv;
+      
+      // BoxGeometry has 24 vertices (4 per face, 6 faces)
+      // We need to move vertices on BOTH front and back faces based on cornerOffsets
+      // This way the box maintains its depth but the entire "column" moves
+      
+      // Track which vertices belong to front face for UV updates
+      const frontFaceVertices = [];
+      
+      for (let i = 0; i < positions.count; i++) {
+        const x = positions.getX(i);
+        const y = positions.getY(i);
+        const z = positions.getZ(i);
+        
+        // Modify both front face (z = baseDepth/2) and back face (z = -baseDepth/2)
+        if (Math.abs(Math.abs(z) - baseDepth/2) < 0.001) {
+          // Determine which corner this vertex represents
+          const xSign = x > 0 ? 1 : -1;
+          const ySign = y > 0 ? 1 : -1;
+          
+          let offsetIndex = -1;
+          if (xSign < 0 && ySign > 0) offsetIndex = 0; // Top-left
+          else if (xSign > 0 && ySign > 0) offsetIndex = 1; // Top-right
+          else if (xSign > 0 && ySign < 0) offsetIndex = 2; // Bottom-right
+          else if (xSign < 0 && ySign < 0) offsetIndex = 3; // Bottom-left
+          
+          if (offsetIndex >= 0) {
+            const offset = cornerOffsets[offsetIndex];
+            const newX = offset.x * baseWidth/2;
+            const newY = offset.y * baseHeight/2;
+            
+            // Apply the same X,Y offset to both front and back faces
+            // This maintains depth while moving the entire corner column
+            positions.setXYZ(i, newX, newY, z);
+            
+            // If this is the front face, track it for UV update
+            if (z > 0) {
+              frontFaceVertices.push({ 
+                index: i, 
+                offsetIndex: offsetIndex,
+                newX: newX,
+                newY: newY
+              });
+            }
+          }
+        }
+      }
+      
+      // Update UV coordinates for front face to match distorted corners
+      // This makes the texture follow the corner pin movements
+      if (frontFaceVertices.length > 0) {
+        // Calculate the bounding box of the distorted front face
+        let minX = Infinity, maxX = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+        
+        frontFaceVertices.forEach(v => {
+          minX = Math.min(minX, v.newX);
+          maxX = Math.max(maxX, v.newX);
+          minY = Math.min(minY, v.newY);
+          maxY = Math.max(maxY, v.newY);
+        });
+        
+        const rangeX = maxX - minX;
+        const rangeY = maxY - minY;
+        
+        // Update UV coordinates proportionally
+        frontFaceVertices.forEach(v => {
+          // Map position to UV space (0-1)
+          const u = (v.newX - minX) / rangeX;
+          const vCoord = (v.newY - minY) / rangeY;
+          
+          uvs.setXY(v.index, u, vCoord);
+        });
+        
+        uvs.needsUpdate = true;
+      }
+      
+      positions.needsUpdate = true;
+      geometry.computeVertexNormals();
+    }
+
+    function createCornerPinUI() {
+      for (let i = 0; i < 4; i++) {
+        const pinDiv = document.createElement('div');
+        pinDiv.className = 'corner-pin';
+        pinDiv.dataset.index = i;
+        document.body.appendChild(pinDiv);
+        cornerPinDivs.push(pinDiv);
+      }
+      updateCornerPinPositions();
+    }
+
+    function updateCornerPinPositions() {
+      cornerOffsets.forEach((offset, i) => {
+        // Calculate world position of this corner
+        const localPos = new THREE.Vector3(
+          offset.x * baseWidth/2,
+          offset.y * baseHeight/2,
+          baseDepth/2
+        );
+        
+        const worldPos = localPos.applyMatrix4(planeMesh.matrixWorld);
+        const screenPos = toScreenPosition(worldPos, camera, renderer);
+        
+        cornerPinDivs[i].style.left = (screenPos.x - 7) + 'px';
+        cornerPinDivs[i].style.top = (screenPos.y - 7) + 'px';
+      });
+    }
+
+    function toScreenPosition(pos, camera, renderer) {
+      const vector = pos.clone();
+      vector.project(camera);
+      
+      const x = (vector.x * 0.5 + 0.5) * renderer.domElement.clientWidth;
+      const y = (-(vector.y) * 0.5 + 0.5) * renderer.domElement.clientHeight;
+      
+      return { x, y };
+    }
+
+    function onMouseDown(event) {
+      // Check if we clicked on a corner pin
+      for (let i = 0; i < cornerPinDivs.length; i++) {
+        const rect = cornerPinDivs[i].getBoundingClientRect();
+        if (event.clientX >= rect.left && event.clientX <= rect.right &&
+            event.clientY >= rect.top && event.clientY <= rect.bottom) {
+          draggingPin = i;
+          dragStartMouse = { x: event.clientX, y: event.clientY };
+          dragStartOffset = { ...cornerOffsets[i] };
+          event.preventDefault();
+          return;
+        }
+      }
+    }
+
+    function onMouseMove(event) {
+      if (draggingPin === null) return;
+      
+      // Calculate mouse delta in screen space
+      const deltaX = event.clientX - dragStartMouse.x;
+      const deltaY = event.clientY - dragStartMouse.y;
+      
+      // Convert screen delta to world space delta
+      // This is a simplified approach - we project the delta onto the plane
+      const scale = 0.01; // Adjust sensitivity
+      
+      cornerOffsets[draggingPin].x = dragStartOffset.x + deltaX * scale;
+      cornerOffsets[draggingPin].y = dragStartOffset.y - deltaY * scale; // Invert Y
+      
+      // Recreate geometry with new offsets
+      recreateBoxGeometry();
+      updateCornerPinPositions();
+    }
+
+    function onMouseUp(event) {
+      draggingPin = null;
+      dragStartMouse = null;
+      dragStartOffset = null;
+    }
+
+    function onMouseWheel(event) {
+      event.preventDefault();
+      
+      // Zoom in/out by moving camera closer/farther
+      const zoomSpeed = 0.1;
+      const delta = event.deltaY > 0 ? 1 : -1;
+      
+      camera.position.z += delta * zoomSpeed;
+      
+      // Clamp camera position to reasonable limits
+      camera.position.z = Math.max(1, Math.min(20, camera.position.z));
+      
+      updateCornerPinPositions();
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      updateCornerPinPositions();
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      updateCornerPinPositions(); // Update pin positions every frame
+      renderer.render(scene, camera);
+    }
+
+    // Pattern rendering functions
+    async function renderPatternOnPlane(pattern) {
+      // Create canvas for pattern if it doesn't exist
+      if (!patternCanvas) {
+        patternCanvas = document.createElement('canvas');
+      }
+      
+      const PATTERN_SIZE = 2048; // Ultra high resolution for crisp texture at any angle
+      patternCanvas.width = PATTERN_SIZE;
+      patternCanvas.height = PATTERN_SIZE;
+      const ctx = patternCanvas.getContext('2d');
+      
+      ctx.clearRect(0, 0, PATTERN_SIZE, PATTERN_SIZE);
+      
+      const CELL = 120;
+      const gridW = Math.ceil(PATTERN_SIZE / CELL);
+      const gridH = Math.ceil(PATTERN_SIZE / CELL);
+      const grid = Array.from({ length: gridH }, () => Array(gridW).fill(false));
+      const GAP = 1.2;
+      
+      // Load brick images
+      const imgs = await Promise.all(
+        pattern.images.map(src => 
+          new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = src;
+          })
+        )
+      );
+      
+      if (!imgs.length) return;
+      
+      // Brick shapes
+      const bricks = [
+        { w: 240, h: 240, cellsW: 2, cellsH: 2 }, // square
+        { w: 240, h: 120, cellsW: 2, cellsH: 1 }, // horizontal
+        { w: 120, h: 240, cellsW: 1, cellsH: 2 }  // vertical
+      ];
+      
+      function canPlace(gx, gy, shape) {
+        if (gx + shape.cellsW > gridW || gy + shape.cellsH > gridH) return false;
+        for (let y = 0; y < shape.cellsH; y++) {
+          for (let x = 0; x < shape.cellsW; x++) {
+            if (grid[gy + y][gx + x]) return false;
+          }
+        }
+        return true;
+      }
+      
+      function occupy(gx, gy, shape) {
+        for (let y = 0; y < shape.cellsH; y++) {
+          for (let x = 0; x < shape.cellsW; x++) {
+            grid[gy + y][gx + x] = true;
+          }
+        }
+      }
+      
+      // Draw background if exists
+      if (pattern.background) {
+        const bgImg = new Image();
+        bgImg.src = pattern.background;
+        await new Promise(res => bgImg.onload = res);
+        const patternFill = ctx.createPattern(bgImg, "repeat");
+        ctx.fillStyle = patternFill;
+        ctx.fillRect(0, 0, PATTERN_SIZE, PATTERN_SIZE);
+      }
+      
+      // Fill grid with bricks
+      for (let gy = 0; gy < gridH; gy++) {
+        for (let gx = 0; gx < gridW; gx++) {
+          if (grid[gy][gx]) continue;
+          
+          const shuffled = bricks.sort(() => Math.random() - 0.5);
+          let placed = false;
+          
+          for (const shape of shuffled) {
+            if (canPlace(gx, gy, shape)) {
+              occupy(gx, gy, shape);
+              
+              const px = gx * CELL;
+              const py = gy * CELL;
+              const img = imgs[Math.floor(Math.random() * imgs.length)];
+              
+              ctx.drawImage(
+                img,
+                px + GAP / 2,
+                py + GAP / 2,
+                shape.w - GAP,
+                shape.h - GAP
+              );
+              
+              placed = true;
+              break;
+            }
+          }
+          
+          if (!placed) {
+            grid[gy][gx] = true;
+          }
+        }
+      }
+      
+      // Create texture from canvas
+      if (patternTexture) {
+        patternTexture.dispose();
+      }
+      
+      patternTexture = new THREE.CanvasTexture(patternCanvas);
+      patternTexture.wrapS = THREE.RepeatWrapping;
+      patternTexture.wrapT = THREE.RepeatWrapping;
+      patternTexture.colorSpace = THREE.SRGBColorSpace; // Ensure accurate color reproduction
+      
+      // Crisp texture settings for perspective views
+      patternTexture.minFilter = THREE.LinearMipmapLinearFilter; // Smooth when far away
+      patternTexture.magFilter = THREE.LinearFilter; // Smooth when close
+      patternTexture.anisotropy = renderer.capabilities.getMaxAnisotropy(); // Max sharpness at angles
+      patternTexture.generateMipmaps = true; // Generate mipmaps for distance
+      patternTexture.needsUpdate = true;
+      
+      // Apply texture ONLY to the front face (index 4) - MeshBasicMaterial
+      // This is the face with the corner pins (the distortable front face)
+      if (Array.isArray(planeMesh.material)) {
+        // Dispose old texture if exists
+        if (planeMesh.material[4].map) {
+          planeMesh.material[4].map.dispose();
+        }
+        planeMesh.material[4].map = patternTexture;
+        planeMesh.material[4].needsUpdate = true;
+        console.log("✅ Pattern texture applied to front face (material index 4)");
+        console.log("Front face material:", planeMesh.material[4]);
+      } else {
+        console.error("❌ Materials are not in array format!");
+        console.log("Current material type:", planeMesh.material);
+      }
+      
+      console.log("Pattern rendered on 3D plane front face (where corner pins are)");
+    }
+    
+    function clearPattern() {
+      // Clear texture from front face only (index 4 - where corner pins are)
+      if (Array.isArray(planeMesh.material) && planeMesh.material[4].map) {
+        planeMesh.material[4].map.dispose();
+        planeMesh.material[4].map = null;
+        planeMesh.material[4].needsUpdate = true;
+      }
+    }
+  </script>
+</body>
+</html>
